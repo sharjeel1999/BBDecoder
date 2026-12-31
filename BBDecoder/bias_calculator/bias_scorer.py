@@ -37,13 +37,11 @@ class BiasScorer:
 
         if self.resize_attentions:
             attentions = transforms.functional.resize(
-                torch.squeeze(attentions),
+                attentions,
                 size = image.shape[-2:],
                 interpolation = transforms.InterpolationMode.BILINEAR,
             )
-        else:
-            attentions = torch.squeeze(attentions)
-        
+
         attentions -= attentions.min(1)[0].min(1)[0].unsqueeze(1).unsqueeze(1)
         attentions /= 1e-7 + attentions.max(1)[0].max(1)[0].unsqueeze(1).unsqueeze(1)
         attentions = torch.clamp(attentions, min=0, max=1)

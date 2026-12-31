@@ -33,9 +33,19 @@ classifiers = [
 ]
 
 dependencies = [
+    "torch>=2.1",
+    "numpy",
+    "matplotlib",
+    "ptflops",
     "torchview>=0.2.7",
     "graphviz"
 ]
+
+[project.optional-dependencies]
+video = ["opencv-python"]
+bias = ["grad-cam", "torchvision"]
+test = ["pytest", "torchvision", "opencv-python-headless"]
+all = ["opencv-python", "grad-cam", "torchvision"]
 
 [project.urls]
 homepage = "https://github.com/sharjeel1999/Black-Box-Decoder"
@@ -53,6 +63,7 @@ packages = [
     "BBDecoder.analysis",
     "BBDecoder.utilities",
     "BBDecoder.archives",
+    "BBDecoder.bias_calculator",
     "BBDecoder.visualizer",
     "BBDecoder.wrappers",
     ]

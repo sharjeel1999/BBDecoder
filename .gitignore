@@ -7,9 +7,10 @@ dist/
 develop-eggs/
 BBDecoder.egg-info/
 testing.py
+tests/
 
-.png
-.gv
+*.png
+*.gv
 
 .vscode/
 #Cache folder

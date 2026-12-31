@@ -3,7 +3,6 @@ import torch.nn as nn
 import numpy as np
 
 import matplotlib.pyplot as plt
-import cv2
 import os
 from pathlib import Path
 
@@ -12,62 +11,48 @@ class LayerAnalyzer():
         pass
 
     def visualize_weight_hist(self, layer_inds, save_folder = None):
+        if save_folder is None:
+            save_folder = os.path.join(self.save_path, 'Weight_histograms')
+        os.makedirs(save_folder, exist_ok = True)
+
         for name, module in self.model.named_children():
-            if module.index in layer_inds:
-                if module.Trainable:
-                    if isinstance(module.main_layer, nn.Module) and not isinstance(module.main_layer, nn.Sequential):
-                        weights = module.main_layer.weight.detach().cpu().numpy().flatten()
+            if module.index in layer_inds and module.Trainable:
+                if isinstance(getattr(module.main_layer, 'weight', None), torch.Tensor):
+                    self._save_weight_hist(module.main_layer.weight, module.name, save_folder)
+                else:
+                    # A block of several layers: one histogram for each weight inside it
+                    for sub_name, param in module.main_layer.named_parameters():
+                        if "weight" in sub_name:
+                            self._save_weight_hist(param, f'{module.name}.{sub_name}', save_folder)
 
-                        plt.figure()
-                        plt.hist(weights, bins = 50)
-                        plt.title(f"Weight Histogram - {module.name}")
-                        plt.xlabel("Weight Value")
-                        plt.ylabel("Frequency")
-                        plt.grid(True)
+    def _save_weight_hist(self, weight, title, save_folder):
+        plt.figure()
+        plt.hist(weight.detach().cpu().numpy().flatten(), bins = 50)
+        plt.title(f"Weight Histogram - {title}")
+        plt.xlabel("Weight Value")
+        plt.ylabel("Frequency")
+        plt.grid(True)
+        plt.savefig(os.path.join(save_folder, f'hist_{title}.jpg'))
+        plt.close()
 
-                        if save_folder == None:
-                            save_folder = os.path.join(self.save_path, 'Weight_histograms')
-                            if not os.path.exists(save_folder):
-                                os.makedirs(save_folder)
+    def threshold_pruning(self, threshold, layer_inds = None):
+        """
+        Sets weights with a magnitude up to threshold to zero. Weights are changed in place,
+        so the optimizer keeps training them and they can become non-zero again.
 
-                        save_file = os.path.join(save_folder, f'hist_{module.name}.jpg')
-                        plt.savefig(save_file)
-                        plt.close()
+        Args:
+            threshold: Largest magnitude to remove.
+            layer_inds (optional): Layers to prune. Default: the layers whose gradients were
+                collected last, or every layer if none were.
+        """
+        if layer_inds is None:
+            layer_inds = self.layer_inds
 
-                    elif isinstance(module.main_layer, nn.Sequential):
-                        for sub_name, sub_module in module.main_layer.named_parameters(): # named_children():
-                            if "weight" in sub_name:
-                                weights = sub_module.detach().cpu().numpy().flatten()
-
-                                plt.figure()
-                                plt.hist(weights, bins = 50)
-                                plt.title(f"Weight Histogram - {module.name}")
-                                plt.xlabel("Weight Value")
-                                plt.ylabel("Frequency")
-                                plt.grid(True)
-
-                                if save_folder == None:
-                                    save_folder = os.path.join(self.save_path, 'Weight_histograms')
-                                    if not os.path.exists(save_folder):
-                                        os.makedirs(save_folder)
-
-                                save_file = os.path.join(save_folder, f'hist_{module.name}.{sub_name}.jpg')
-
-                                plt.savefig(save_file)
-                                plt.close()
-                
-
-    def threshold_pruning(self, threshold):
         for name, module in self.model.named_children():
-            if hasattr(module.main_layer, 'weight'):
-                if module.index in self.layer_inds:
-                    weights = module.main_layer.weight.detach()#.cpu().numpy()
-                    mask = torch.abs(weights) > threshold
-                    module.main_layer.weight = nn.Parameter(module.main_layer.weight * mask)
-
-
-
-
+            weight = getattr(module.main_layer, 'weight', None)
+            if isinstance(weight, torch.Tensor) and (layer_inds is None or module.index in layer_inds):
+                with torch.no_grad():
+                    weight.mul_(weight.abs() > threshold)
 
 
 def test_function_graph(function, function_name, input_shape, y_output, itter_dim = 0):
@@ -123,6 +108,8 @@ def check_feature_hist(input_feats, save_path, bins = 50, min = 0, max = 1):
 
 
 def save_feature_maps(x):
+    import cv2  # optional dependency: pip install BBDecoder[video]
+
     print('===== attention shape: ', x.shape)
     visual_save_path = "/home/user/sharjeel/DEIT/saves/attention_saves/"
         

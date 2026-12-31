@@ -1,21 +1,20 @@
 
 
-def load_matching_weights(model, model_dict):
+def load_matching_weights(model, pretrained_dict):
     '''
+    Loads the pretrained weights whose name and shape match the model.
+
     model: The model to load the weights on to.
-    model_dict: State Dict of the pretrained model.
+    pretrained_dict: State Dict of the pretrained model.
     '''
+    model_dict = model.state_dict()
+
     # Filter out unnecessary keys
-    same_size = 0
-    all_size = 0
-    for k, v in pretrained_dict.items():
-        all_size += 1
-        if k in model_dict and model_dict[k].shape == v.shape:
-            same_size += 1
-            
-    print('usage percentage: ', (same_size*100)/all_size)
-    pretrained_dict = {k: v for k, v in pretrained_dict.items() if k in model_dict and model_dict[k].shape == v.shape}
-    model_dict.update(pretrained_dict)
+    matching = {k: v for k, v in pretrained_dict.items()
+                if k in model_dict and model_dict[k].shape == v.shape}
+
+    print('usage percentage: ', (len(matching)*100)/max(len(pretrained_dict), 1))
+    model_dict.update(matching)
     model.load_state_dict(model_dict)
 
     return model

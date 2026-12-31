@@ -9,15 +9,22 @@ class GradArchive():
         self.gradients = None
 
     def _hook_activations(self, module, input, output):
-        self.activations = output#.detach()
-    
-    def _hook_gradients(self, module, grad_input, grad_output):
-        self.gradients = grad_output[0]#.detach()
+        if not output.requires_grad:
+            output = output.detach().requires_grad_()
+        self.activations = output
+        # The rest of the model gets a copy, so in-place layers can't overwrite the activations
+        return output.clone()
+
+    def record_gradients(self, target_score):
+        self.gradients = torch.autograd.grad(target_score, self.activations)[0]
 
     def get_local_heatmap(self):
         if self.activations is None or self.gradients is None:
             raise ValueError("Activations or gradients have not been recorded. Ensure that you initiate gradcam.")
         
+        if self.activations.dim() != 4:
+            raise ValueError(f"Grad-CAM needs a layer with (N, C, H, W) output, got shape {tuple(self.activations.shape)}.")
+
         # Compute the weights
         weights = torch.mean(self.gradients, dim = (2, 3), keepdim=True)  # Global average pooling over width and height
         

@@ -3,6 +3,7 @@ import torch.nn as nn
 
 from typing import Union
 import os
+import warnings
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -36,17 +37,19 @@ class Main_wrapper(nn.Module):
         self.feats_archive = FlowArchive()
         self.grad_archive = GradArchive()
         self.comp_archive = CompArchive()
-        self.gradcam_flag = False
 
         self.main_layer = layer
         self.Trainable = has_trainable_parameters(self.main_layer)
 
     def initiate_hooks(self):
-        self.main_layer.register_forward_hook(self.grad_archive._hook_activations)
-        self.main_layer.register_backward_hook(self.grad_archive._hook_gradients)
+        return self.main_layer.register_forward_hook(self.grad_archive._hook_activations)
 
     def default_processor(self, x):
-        return x.cpu().detach().numpy()
+        # Average the channels of a [1, channels, height, width] feature into one image
+        x = x[0].detach().cpu()
+        if x.dim() == 3:
+            x = x.float().mean(dim = 0)
+        return x.numpy()
 
     def get_frame_size(self):
         if self.f_width is None or self.f_height is None:
@@ -60,39 +63,34 @@ class Main_wrapper(nn.Module):
             os.makedirs(layer_path)
         
         assert feats.shape[0] == 1, "Batch size must be 1 for feature saving."
-        try:
-            if self.f_width is None and self.f_height is None:
-                self.f_width, self.f_height = feats.shape[2], feats.shape[3]
+        post_proc = self.post_proc_function or self.default_processor
+        if not callable(post_proc):
+            raise TypeError(f"post_proc_function must be callable, but got type: {type(post_proc)}")
 
-            if self.post_proc_function is None:
-                self.post_proc_function = self.default_processor
+        feats = post_proc(feats)
+        if not isinstance(feats, np.ndarray):
+            raise TypeError(f"output of the post_proc function must be a numpy array, but got type: {type(feats)}")
 
-            print('-- before post proc function --')
-            assert callable(self.post_proc_function), \
-            f"post_proc_function must be callable, but got type: {type(self.post_proc_function)}"
-
-            feats = self.post_proc_function(feats)
-
-            assert isinstance(feats, np.ndarray), \
-            f"output of the post_proc function must be a numpy array, but got type: {type(feats)}"
-            
-
-            ind_val = self.feats_archive.max_index
-            plt.imsave(os.path.join(layer_path, f'{self.name}_{ind_val}.png'), feats)#, cmap='gray')
-            self.feats_archive.add_flow(os.path.join(layer_path, f'{self.name}_{ind_val}.png'))
-        except:
-            # raise warning saying that features are not image so saving normal array
-            raise RuntimeWarning("Feature saving failed as images. Saving as numpy arrays instead. Can't generate feature flow.")
-            ind_val = self.feats_archive.max_index
-            np.save(os.path.join(layer_path, f'{self.name}_{ind_val}.npy'), feats)
-            
+        file_path = os.path.join(layer_path, f'{self.name}_{self.feats_archive.max_index}')
+        is_image = feats.ndim == 2 or (feats.ndim == 3 and feats.shape[2] in (3, 4))
+        if is_image:
+            file_path += '.png'
+            plt.imsave(file_path, feats)#, cmap='gray')
+            if self.f_width is None:
+                self.f_height, self.f_width = feats.shape[:2]
+        else:
+            file_path += '.npy'
+            np.save(file_path, feats)
+            warnings.warn(f"Features of shape {feats.shape} are not an image. Saved as a numpy array, "
+                          "which can't be used in the feature video.")
+        self.feats_archive.add_flow(file_path)
 
 
     def forward(self, x, *args, **kwargs):
         out = self.main_layer(x, *args, **kwargs)
 
         if self.record_comps and self.Trainable:
-            self.comp_archive.record_comps(self.main_layer, x)
+            self.comp_archive.record_comps(self.main_layer, x, args, kwargs)
             self.comp_archive.record_inf_time(self.main_layer, x, args, kwargs)
 
         if self.record_inter_features:
