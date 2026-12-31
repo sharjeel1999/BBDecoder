@@ -1,11 +1,13 @@
 from .visualizer import list_layers, draw_graph
 from .analysis import GradAnalyzer, LayerAnalyzer
 from .wrappers import Main_wrapper
-from .utilities import evaluation_mode, batched_input_size
+from .utilities import evaluation_mode, batched_input_size, first_tensor
 
 import torch
 import torch.nn as nn
+from torch.utils.flop_counter import FlopCounterMode
 import csv
+import difflib
 import os
 import sys
 import numpy as np
@@ -22,7 +24,12 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
                  modular = True
                  ):
         """
-        Wrappes the entire model and contains functions to visualize and analyze the wrapped model
+        Contains functions to visualize and analyze a model. The model itself is not changed:
+        its layers are recorded with hooks, which are removed after each analysis.
+
+        Layers are selected by index or by name. Top-level layers have an index (0, 1, ...).
+        Every layer has a name, such as 'layer3.0.conv2'. Both are printed at the start.
+
         Args:
             model: Model to be analyzed.
             save_path: Main folder where the analysis results are saved.
@@ -30,6 +37,9 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
                 Sizes with four or more dimensions must include the batch dimension.
                 Leave it out for models that don't take a single float tensor, such as
                 language models. The complexity summary is then skipped.
+            depth: How many levels of nested layers to show in the layer list and the
+                architecture graph. Deeper layers can still be selected by name.
+            modular: Not used.
         """
         super(Master_analyzer, self).__init__()
         self.model = model
@@ -48,7 +58,7 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
 
         self.layer_names = []
 
-        self.cur_depth = 0
+        self.layers = {}
         self.wrap_layers()
 
         self.summary()
@@ -59,7 +69,7 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
 
     def summary(self):
         print('----- List of layer and their indices -----')
-        list_layers(self.model)
+        list_layers(self.model, self.depth)
 
         # total_params = sum(p.numel() for p in self.model.parameters())
         # print(f'----- Total model parameters: {total_params} -----')
@@ -86,19 +96,9 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
         device = param.device if param is not None else 'cpu'
         with evaluation_mode(self):
             model_graph = draw_graph(self, input_size = self.input_size, expand_nested=True, hide_module_functions=True,
-                                     directory = self.save_path, depth = 5, device = device)
+                                     directory = self.save_path, depth = self.depth + 1, device = device)
         model_graph.visual_graph.render("Model_architecture", format = "png")
         print('-------- Model architecture saved -----')
-
-    def intiate_comps_recording(self):
-        for name, module in self.model.named_children():
-                if isinstance(module, Main_wrapper):
-                    module.record_comps = True
-
-    def stop_comps_recording(self):
-        for name, module in self.model.named_children():
-            if isinstance(module, Main_wrapper):
-                module.record_comps = False
 
     # since i am not using torchview maybe remove this and just use forward_propagation or replace it with forward_propagation
     # CHECK THIS........
@@ -108,22 +108,93 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
 
 
     def wrap_layers(self):
-            for z, (name, module) in enumerate(self.model.named_children()):
-                self.layer_names.append(name)
-                
-                if isinstance(module, nn.Module) or isinstance(module, nn.Sequential):#and not list(module.children()):  
-                    setattr(self.model, name, Main_wrapper(module, name, z))
+        """Creates a recorder for each top-level layer. The model is not changed."""
+        for z, (name, module) in enumerate(self.model.named_children()):
+            self.layer_names.append(name)
+            self.layers[name] = Main_wrapper(module, name, z)
 
 
-    def forward_propagation(self, x, record_comps=False, *args, **kwargs):
+    def get_layer(self, layer):
+        """
+        Returns the recorder of a layer.
+
+        Args:
+            layer: Index of a top-level layer, or the name of any layer, such as 'layer3.0.conv2'.
+        """
+        if isinstance(layer, (int, np.integer)):
+            if not 0 <= layer < len(self.layer_names):
+                raise ValueError(f"Layer with index {layer} not found. The model has indices 0 to {len(self.layer_names) - 1}.")
+            layer = self.layer_names[layer]
+
+        modules = dict(self.model.named_modules(remove_duplicate = False))
+        if not layer or layer not in modules:
+            close = difflib.get_close_matches(str(layer), modules, n = 3)
+            hint = f" Did you mean: {', '.join(close)}?" if close else ""
+            raise ValueError(f"Layer with name '{layer}' not found.{hint}")
+
+        if layer not in self.layers:
+            self.layers[layer] = Main_wrapper(modules[layer], layer)
+        # The layer may have been replaced in the model, such as a new classifier head
+        self.layers[layer].main_layer = modules[layer]
+        return self.layers[layer]
+
+
+    def get_layers(self, layer_inds = None):
+        """Returns the recorders of one or several layers. Default: every top-level layer."""
+        if layer_inds is None:
+            layer_inds = self.layer_names
+        elif isinstance(layer_inds, (str, int, np.integer)):
+            layer_inds = [layer_inds]
+        return list(dict.fromkeys(self.get_layer(layer) for layer in layer_inds))
+
+
+    def forward_propagation(self, x, record_comps=False, *args, comp_layers=None, **kwargs):
+        """
+        Runs the model on x. Other arguments are passed on to the model.
+
+        Args:
+            x: Input to the model.
+            record_comps: Measures the operations and inference time of the layers, for
+                save_comps_plots(). This runs the model two more times, in evaluation mode.
+            comp_layers (optional): Layers to measure. Default: every top-level layer.
+        """
         if record_comps:
-            self.intiate_comps_recording()
+            self.record_comps(x, *args, comp_layers = comp_layers, **kwargs)
 
+        return self.model(x, *args, **kwargs)
+
+
+    def record_comps(self, x, *args, comp_layers=None, **kwargs):
+        layers = self.get_layers(comp_layers)
+        for layer in self.layers.values():
+            layer.comp_archive.reset()
+
+        counter = FlopCounterMode(display = False)
+        hooks = []
         try:
-            return self.model(x, *args, **kwargs)
+            with evaluation_mode(self.model), torch.no_grad():
+                # Counting slows the model down, so time it in a separate pass
+                for layer in layers:
+                    hooks += layer.comp_archive.record_comps(layer.main_layer, counter)
+                with counter:
+                    self.model(x, *args, **kwargs)
+                self._remove_hooks(hooks)
+
+                for layer in layers:
+                    hooks += layer.comp_archive.record_inf_time(layer.main_layer)
+                self.model(x, *args, **kwargs)
         finally:
-            if record_comps:
-                self.stop_comps_recording()
+            self._remove_hooks(hooks)
+
+
+    def _remove_hooks(self, hooks):
+        while hooks:
+            hooks.pop().remove()
+
+
+    def _did_not_run(self, layer):
+        return RuntimeError(f"Layer '{layer.name}' did not run in the forward pass, so nothing was recorded. "
+                            "Its parent may use the weights directly or skip it. Select the parent layer instead.")
 
 
     def backward_propagation(self, loss, collect_grads = False, layer_inds = None):
@@ -133,7 +204,7 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
         Args:
             loss: loss between prediction and ground truth.
             collect_grad: Beggins to collect gradients, L1 and L2 norms if collect_grad = True.
-            layers: List of layers to be processed.
+            layer_inds: List of layers to be processed, by index or name.
         """
         loss.backward()
 
@@ -147,12 +218,12 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
         flops = []        
         inf_times = []
         layer_names = []
-        for name, module in self.model.named_children():
-            comps_info = module.comp_archive.get_comps()
-            if comps_info['flops'] is not None and module.Trainable:
+        for layer in self.layers.values():
+            comps_info = layer.comp_archive.get_comps()
+            if comps_info['flops'] is not None and layer.Trainable:
                 flops.append(comps_info['flops'])
                 inf_times.append(comps_info['inf_time'])
-                layer_names.append(module.name)
+                layer_names.append(layer.name)
 
         if len(layer_names) == 0:
             raise ValueError("Nothing recorded. Call forward_propagation(x, record_comps = True) first.")
@@ -202,58 +273,49 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
 
 
     # Runs a forward prop, so it must stay here
-    def get_sim(self, x, layer_inds, dim, sim_method = 'kl_divergence'):
+    def get_sim(self, x, layer_inds, dim, sim_method = 'kl_divergence', **model_kwargs):
         """
         Calculates the similarity between the features across dim.
 
         Args:
             x: Input to the model.
-            layer_inds: A list containing the layers that need to be processed.
+            layer_inds: A list containing the layers that need to be processed, by index or name.
             dim: Dimension to calculate the similarity across.
             sim_method (str, optional): Specifies the method to apply for similarity:
                 'cosine' | 'kl_divergence'. Default: 'kl_divergence'.
                 KL divergence is 0 for identical features and grows as they differ.
                 Cosine similarity is 1 for identical features.
+            model_kwargs: Other arguments for the model, such as attention_mask.
         """
-        for name, module in self.model.named_children():
-            if module.index in layer_inds:
-                module.record_sim = True
-                module.sim_method = sim_method
-                module.sim_dim = dim
-
+        layers = self.get_layers(layer_inds)
+        counts = [len(layer.sim_scores) for layer in layers]
+        hooks = []
         try:
+            for layer in layers:
+                hooks.append(layer.record_similarity(sim_method, dim))
             with evaluation_mode(self.model), torch.no_grad():
-                _ = self.model(x)
+                _ = self.model(x, **model_kwargs)
         finally:
-            for name, module in self.model.named_children():
-                module.record_sim = False
+            self._remove_hooks(hooks)
 
-        for name, module in self.model.named_children():
-            if module.index in layer_inds:
-                print(f'Layer Index: {module.index}, Layer Name: {module.name}, Similarity Scores: {module.sim_scores}')
-    
+        for layer, count in zip(layers, counts):
+            if len(layer.sim_scores) == count:
+                raise self._did_not_run(layer)
+            index = '' if layer.index is None else f'Layer Index: {layer.index}, '
+            print(f'{index}Layer Name: {layer.name}, Similarity Scores: {layer.sim_scores}')
 
 
     def initiate_feature_recoding(self, layer, path, post_proc = None):
         """
-        Initiates the recording of intermediate features for the specified layer.
+        Saves the features of the specified layer in the next forward pass.
 
         Args:
             layer: Layer to be processed.
         """
-        for name, module in self.model.named_children():
-            if module.index == layer:
-                module.record_inter_features = True
-                module.inter_features_path = path
-                if post_proc is not None:
-                    module.post_proc_function = post_proc
-                    
-                # if dim is not None:
-                #     module.record_dim = dim
-                break
+        self.get_layer(layer).record_features(path, post_proc)
 
     # Maybe do this for a batch of inputs instead of a single test_input
-    def get_inter_features(self, test_input, layer, path, post_proc = None):
+    def get_inter_features(self, test_input, layer, path, post_proc = None, **model_kwargs):
         """
         Saves the intermediate features of the specified layer.
 
@@ -263,12 +325,19 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
             path: Folder Path to save the intermediate features.
             post_proc (optional): Function that turns the features into a numpy image of shape
                 [height, width] or [height, width, 3]. By default the channels are averaged.
+            model_kwargs: Other arguments for the model, such as attention_mask.
         """
 
         self.initiate_feature_recoding(layer, path, post_proc)
 
-        with evaluation_mode(self.model), torch.no_grad():
-            _ = self.model(test_input)
+        layer = self.get_layer(layer)
+        try:
+            with evaluation_mode(self.model), torch.no_grad():
+                _ = self.model(test_input, **model_kwargs)
+            if layer.feature_hook is not None:
+                raise self._did_not_run(layer)
+        finally:
+            layer.stop_feature_recording()
 
     # initiate recording before calling this function. initiate recoding -> train -> compile_feature_evolution
     def compile_feature_evolution(self, layer, fps = 5):
@@ -285,61 +354,54 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
         except ImportError as e:
             raise ImportError("compile_feature_evolution needs OpenCV: pip install BBDecoder[video]") from e
 
-        for name, module in self.model.named_children():
-            if module.index == layer:
-                frames = []
-                for sample in module.feats_archive.get_all_flows():
-                    image = cv2.imread(sample) if sample.endswith('.png') else None
-                    if image is None:
-                        print(f'Could not open image at path: {sample}')
-                    else:
-                        frames.append(image)
+        recorder = self.get_layer(layer)
+        frames = []
+        for sample in recorder.feats_archive.get_all_flows():
+            image = cv2.imread(sample) if sample.endswith('.png') else None
+            if image is None:
+                print(f'Could not open image at path: {sample}')
+            else:
+                frames.append(image)
 
-                if len(frames) == 0:
-                    raise ValueError(f"No feature images saved for layer {layer}. Call get_inter_features() first.")
+        if len(frames) == 0:
+            raise ValueError(f"No feature images saved for layer {layer}. Call get_inter_features() first.")
 
-                os.makedirs(self.save_path, exist_ok = True)
-                video_path = os.path.join(self.save_path, f'Layer{module.index}_feature_evolution.mp4')
-                width, height = module.get_frame_size()
-                vid_out = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*'mp4v'), fps, (width, height))
-                if not vid_out.isOpened():
-                    raise RuntimeError(f'Could not open video writer for {video_path}')
+        os.makedirs(self.save_path, exist_ok = True)
+        name = recorder.name if recorder.index is None else recorder.index
+        video_path = os.path.join(self.save_path, f'Layer{name}_feature_evolution.mp4')
+        width, height = recorder.get_frame_size()
+        vid_out = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*'mp4v'), fps, (width, height))
+        if not vid_out.isOpened():
+            raise RuntimeError(f'Could not open video writer for {video_path}')
 
-                for image in frames:
-                    # The writer silently drops frames of any other size
-                    if image.shape[:2] != (height, width):
-                        image = cv2.resize(image, (width, height))
-                    vid_out.write(image)
-                vid_out.release()
-                return
-
-        raise ValueError(f"Layer with index {layer} not found.")
+        for image in frames:
+            # The writer silently drops frames of any other size
+            if image.shape[:2] != (height, width):
+                image = cv2.resize(image, (width, height))
+            vid_out.write(image)
+        vid_out.release()
 
 
-    def GradCAM_run(self, layer, input_tensor, target_class = None):
+    def GradCAM_run(self, layer, input_tensor, target_class = None, **model_kwargs):
         """
         Generates a Grad-CAM heatmap for the specified layer.
 
         Supports classification outputs shaped (N, C) and segmentation outputs
         shaped (N, C, H, W) by reducing the selected class scores to a scalar
-        before backpropagation.
+        before backpropagation. The layer is selected by index or name, and its output
+        must be shaped (N, C, H, W).
         """
 
-        target_module = None
-        for name, module in self.model.named_children():
-            if module.index == layer:
-                target_module = module
-                break
-
-        if target_module is None:
-            raise ValueError(f"Layer with index {layer} not found.")
-
+        target_module = self.get_layer(layer)
         hook = target_module.initiate_hooks()
         try:
             with evaluation_mode(self.model), torch.enable_grad():
-                output = self.model(input_tensor)
+                output = first_tensor(self.model(input_tensor, **model_kwargs))
         finally:
             hook.remove()
+
+        if target_module.grad_archive.activations is None:
+            raise self._did_not_run(target_module)
 
         if output.dim() == 4:  # Segmentation: (N, C, H, W)
             if target_class is None:

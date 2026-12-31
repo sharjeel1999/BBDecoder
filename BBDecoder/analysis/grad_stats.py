@@ -134,24 +134,25 @@ class GradAnalyzer():
         l1_grads = []
         l2_grads = []
         layers = []
-        for name, module in self.model.named_children():
-
-            if module.index in self.layer_inds:
-                for n, p in module.named_parameters():
-                    if(p.requires_grad) and ("bias" not in n):
-                        layers.append(n.replace('main_layer', module.name, 1))
-                        if p.grad is None:
-                            ave_grads.append(0)
-                            max_grads.append(0)
-                            l1_grads.append(0)
-                            l2_grads.append(0)
-                        else:
-                            ave_grads.append(p.grad.abs().mean().item())
-                            max_grads.append(p.grad.abs().max().item())
-                            l1_grads.append(p.grad.abs().sum().item())
-                            l2_grads.append(torch.sqrt((p.grad**2).sum()).item())
-                        # if self.grad_hist_flag:
-                        #     self.generate_hist(p, module.index)
+        seen = set()
+        for layer in self.get_layers(self.layer_inds):
+            for n, p in layer.main_layer.named_parameters():
+                # A parameter can be selected twice, such as with ['layer1', 'layer1.0']
+                if(p.requires_grad) and ("bias" not in n) and (p not in seen):
+                    seen.add(p)
+                    layers.append(f'{layer.name}.{n}')
+                    if p.grad is None:
+                        ave_grads.append(0)
+                        max_grads.append(0)
+                        l1_grads.append(0)
+                        l2_grads.append(0)
+                    else:
+                        ave_grads.append(p.grad.abs().mean().item())
+                        max_grads.append(p.grad.abs().max().item())
+                        l1_grads.append(p.grad.abs().sum().item())
+                        l2_grads.append(torch.sqrt((p.grad**2).sum()).item())
+                    # if self.grad_hist_flag:
+                    #     self.generate_hist(p, layer.index)
 
         return np.array(ave_grads), np.array(max_grads), np.array(l1_grads), np.array(l2_grads), np.array(layers)
 

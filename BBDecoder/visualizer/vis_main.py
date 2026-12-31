@@ -22,9 +22,21 @@ from .custom_recorder import (
 
 )
 
-def list_layers(model):
-    for name, module in model.named_children():
-        print(f"Layer Index: {module.index}, Layer Name: {module.name}")
+def list_layers(model, depth = 1):
+    """
+    Prints the layers of a model. Top-level layers have an index and a name,
+    the layers inside them are selected by name.
+
+    Args:
+        model: Model to be listed.
+        depth: How many levels of nested layers to print.
+    """
+    for index, (name, module) in enumerate(model.named_children()):
+        print(f"Layer Index: {index}, Layer Name: {name}")
+        for sub_name, _ in module.named_modules():
+            level = sub_name.count('.') + 1
+            if sub_name and level < depth:
+                print(f"{'    ' * level}Layer Name: {name}.{sub_name}")
 
 
 COMPILED_MODULES = (ScriptModule,)

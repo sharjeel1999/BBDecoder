@@ -78,8 +78,8 @@ def test_analysis_keeps_training_mode(tmp_path):
     x = images(1)
 
     def check():
-        assert model.training and model.conv.main_layer.training
-        assert not model.bn.main_layer.training
+        assert model.training and model.conv.training
+        assert not model.bn.training
 
     check()
     analyzer.get_sim(x, [CONV], 1)
@@ -97,7 +97,7 @@ def test_analysis_keeps_training_mode(tmp_path):
 def test_get_sim_stops_recording(analyzer):
     analyzer.get_sim(images(1), [CONV], 1)
     analyzer.forward_propagation(images())
-    assert len(analyzer.model.conv.sim_scores) == 1
+    assert len(analyzer.get_layer(CONV).sim_scores) == 1
 
 
 # ----- Gradients -----
@@ -124,7 +124,7 @@ def test_gradient_axis(analyzer, monkeypatch, y_max):
 
 
 def test_unused_parameters_count_as_zero(analyzer):
-    analyzer.model.fc.main_layer.weight.grad = None
+    analyzer.model.fc.weight.grad = None
     analyzer.collect_grads([FC])
     assert analyzer.max_grads.tolist() == [[0]]
 
@@ -144,20 +144,20 @@ def test_save_tracked_data(analyzer, tmp_path):
 def test_pruned_layer_keeps_training(analyzer):
     optimizer = torch.optim.SGD(analyzer.parameters(), lr = 1.0)
     analyzer.threshold_pruning(0.1)
-    weight = analyzer.model.conv.main_layer.weight
+    weight = analyzer.model.conv.weight
     assert ((weight == 0) | (weight.abs() > 0.1)).all() and (weight == 0).any()
 
     before = weight.detach().clone()
     train_step(analyzer)
     optimizer.step()
-    assert not torch.equal(before, analyzer.model.conv.main_layer.weight)
+    assert not torch.equal(before, analyzer.model.conv.weight)
 
 
 def test_pruning_selected_layers(analyzer):
-    before = analyzer.model.fc.main_layer.weight.detach().clone()
+    before = analyzer.model.fc.weight.detach().clone()
     analyzer.threshold_pruning(10, layer_inds = [CONV])
-    assert (analyzer.model.conv.main_layer.weight == 0).all()
-    assert torch.equal(before, analyzer.model.fc.main_layer.weight)
+    assert (analyzer.model.conv.weight == 0).all()
+    assert torch.equal(before, analyzer.model.fc.weight)
 
 
 def test_weight_hist(analyzer, tmp_path):
@@ -188,7 +188,7 @@ def test_default_feature_image_and_video(analyzer, tmp_path):
     cv2 = pytest.importorskip("cv2")
     for _ in range(3):
         analyzer.get_inter_features(images(1, 32, 64), CONV, str(tmp_path / 'saves'))
-    files = analyzer.model.conv.feats_archive.get_all_flows()
+    files = analyzer.get_layer(CONV).feats_archive.get_all_flows()
     assert cv2.imread(files[0]).shape == (32, 64, 3)
 
     analyzer.compile_feature_evolution(CONV)
@@ -212,23 +212,22 @@ def test_features_that_are_not_images(analyzer, tmp_path):
 # ----- Complexity -----
 
 def test_comps(analyzer, tmp_path):
-    mean_before = analyzer.model.bn.main_layer.running_mean.clone()
+    mean_before = analyzer.model.bn.running_mean.clone()
     analyzer.eval()
     analyzer.forward_propagation(images(1), record_comps = True)
     analyzer.train()
-    assert torch.equal(mean_before, analyzer.model.bn.main_layer.running_mean)
+    assert torch.equal(mean_before, analyzer.model.bn.running_mean)
 
-    comps = analyzer.model.conv.comp_archive.get_comps()
+    comps = analyzer.get_layer(CONV).comp_archive.get_comps()
     assert comps['flops'] == 3 * 8 * 3 * 3 * 16 * 16
     assert comps['inf_time'] > 0
-    assert not analyzer.model.conv.record_comps
     analyzer.save_comps_plots(str(tmp_path / 'plots'))
     assert os.path.exists(tmp_path / 'plots' / 'comps_plots.png')
 
 
 def test_comps_update_batch_norm_only_once(analyzer):
     analyzer.forward_propagation(images(), record_comps = True)
-    assert analyzer.model.bn.main_layer.num_batches_tracked == 1
+    assert analyzer.model.bn.num_batches_tracked == 1
 
 
 # ----- Grad-CAM -----
@@ -258,7 +257,7 @@ def test_gradcam_leaves_no_trace(analyzer):
     for _ in range(3):
         analyzer.GradCAM_run(BLOCK, images(1))
     assert all(torch.equal(a, p.grad) for a, p in zip(grads, analyzer.parameters()))
-    assert len(analyzer.model.block.main_layer._forward_hooks) == 0
+    assert len(analyzer.model.block._forward_hooks) == 0
 
 
 def test_gradcam_works_on_frozen_model(analyzer):

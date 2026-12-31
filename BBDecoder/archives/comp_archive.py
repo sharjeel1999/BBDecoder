@@ -1,33 +1,54 @@
 import time
-import torch
-from torch.utils.flop_counter import FlopCounterMode
-
-from ..utilities import evaluation_mode
 
 
 class CompArchive():
+    """
+    Measures one layer with hooks while the model runs. A layer that runs several
+    times in one pass is measured as the sum of its runs.
+    """
     def __init__(self):
         self.memory = None
+        self.reset()
+
+    def reset(self):
         self.flops = None
         self.inf_time = None
 
-    def record_comps(self, layer, x, args=(), kwargs=None):
+    def record_comps(self, layer, counter):
         """
         Counts multiply-accumulate operations for convolutions, matrix products and
         attention. Normalization, pooling and activations are not counted.
-        """
-        counter = FlopCounterMode(display = False)
-        # evaluation mode keeps this extra pass from updating batch norm statistics
-        with evaluation_mode(layer), torch.no_grad(), counter:
-            layer(x, *args, **(kwargs or {}))
-        # PyTorch counts a multiply and an add separately
-        self.flops = counter.get_total_flops() // 2
 
-    def record_inf_time(self, layer, x, args=(), kwargs=None):
-        with evaluation_mode(layer), torch.no_grad():
-            start_time = time.perf_counter()
-            layer(x, *args, **(kwargs or {}))
-            self.inf_time = time.perf_counter() - start_time
+        Args:
+            layer: Layer to be measured.
+            counter: The FlopCounterMode that the model runs under.
+
+        Returns:
+            The hooks, to be removed after the pass.
+        """
+        def add(amount):
+            # PyTorch counts a multiply and an add separately
+            self.flops = (self.flops or 0) + amount // 2
+
+        return self._measure(layer, counter.get_total_flops, add)
+
+    def record_inf_time(self, layer):
+        """Times the layer. Returns the hooks, to be removed after the pass."""
+        def add(amount):
+            self.inf_time = (self.inf_time or 0) + amount
+
+        return self._measure(layer, time.perf_counter, add)
+
+    def _measure(self, layer, read, add):
+        starts = []
+
+        def before(module, inputs):
+            starts.append(read())
+
+        def after(module, inputs, output):
+            add(read() - starts.pop())
+
+        return [layer.register_forward_pre_hook(before), layer.register_forward_hook(after)]
 
     def get_comps(self):
         comps_info = {

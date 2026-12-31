@@ -1,5 +1,7 @@
 import torch
 
+from ..utilities import first_tensor, replace_first_tensor
+
 class GradArchive():
     """An archive that stores gradients of solutions."""
 
@@ -9,11 +11,12 @@ class GradArchive():
         self.gradients = None
 
     def _hook_activations(self, module, input, output):
-        if not output.requires_grad:
-            output = output.detach().requires_grad_()
-        self.activations = output
+        activations = first_tensor(output)
+        if not activations.requires_grad:
+            activations = activations.detach().requires_grad_()
+        self.activations = activations
         # The rest of the model gets a copy, so in-place layers can't overwrite the activations
-        return output.clone()
+        return replace_first_tensor(output, activations.clone())
 
     def record_gradients(self, target_score):
         self.gradients = torch.autograd.grad(target_score, self.activations)[0]

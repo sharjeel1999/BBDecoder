@@ -1,13 +1,11 @@
-import torch
 import torch.nn as nn
 
-from typing import Union
 import os
 import warnings
 import matplotlib.pyplot as plt
 import numpy as np
 
-from ..utilities import cosine_similarity, kl_divergence
+from ..utilities import cosine_similarity, kl_divergence, first_tensor
 from ..archives import FlowArchive, GradArchive, CompArchive
 
 
@@ -15,34 +13,68 @@ def has_trainable_parameters(module):
     return any(p.requires_grad for p in module.parameters())
 
 
-class Main_wrapper(nn.Module):
-    def __init__(self, layer: Union[nn.Module, nn.Sequential], name, index):
-        super().__init__()
+class Main_wrapper:
+    """
+    Watches one layer of a model and stores what is recorded from it.
 
-        self.index = index
-        self.name = name
+    The layer stays where it is in the model. Recording uses PyTorch forward hooks,
+    which are removed as soon as the recording is done.
+    """
+    def __init__(self, layer: nn.Module, name, index = None):
+        self.main_layer = layer
+        self.name = name    # full name in the model, such as 'layer3.0.conv2'
+        self.index = index  # only for the top-level layers
 
-        self.record_comps = False
-        self.record_sim = False
-        self.sim_method = None
-        self.sim_dim = None
         self.sim_scores = []
 
-        self.record_inter_features = False
         self.inter_features_path = None
         # self.record_dim = None
         self.f_width, self.f_height = None, None
         self.post_proc_function = None
+        self.feature_hook = None
 
         self.feats_archive = FlowArchive()
         self.grad_archive = GradArchive()
         self.comp_archive = CompArchive()
 
-        self.main_layer = layer
-        self.Trainable = has_trainable_parameters(self.main_layer)
+    @property
+    def Trainable(self):
+        return has_trainable_parameters(self.main_layer)
+
+    @property
+    def label(self):
+        """Name used for folders, such as '0_conv1' or 'layer3.0.conv2'."""
+        return self.name if self.index is None else f'{self.index}_{self.name}'
 
     def initiate_hooks(self):
+        """Records the activations for Grad-CAM until the returned hook is removed."""
+        self.grad_archive.activations = None
         return self.main_layer.register_forward_hook(self.grad_archive._hook_activations)
+
+    def record_similarity(self, sim_method, dim):
+        """Scores each output of the layer until the returned hook is removed."""
+        def hook(module, inputs, output):
+            self.inter_channel_div(first_tensor(output), sim_method, dim)
+
+        return self.main_layer.register_forward_hook(hook)
+
+    def record_features(self, path, post_proc = None):
+        """Saves the next output of the layer, then stops recording."""
+        self.inter_features_path = path
+        if post_proc is not None:
+            self.post_proc_function = post_proc
+
+        def hook(module, inputs, output):
+            self.stop_feature_recording()
+            self.save_recorded_features(first_tensor(output).detach().clone())
+
+        self.stop_feature_recording()
+        self.feature_hook = self.main_layer.register_forward_hook(hook)
+
+    def stop_feature_recording(self):
+        if self.feature_hook is not None:
+            self.feature_hook.remove()
+            self.feature_hook = None
 
     def default_processor(self, x):
         # Average the channels of a [1, channels, height, width] feature into one image
@@ -58,7 +90,7 @@ class Main_wrapper(nn.Module):
 
     def save_recorded_features(self, feats):
         
-        layer_path = os.path.join(self.inter_features_path,f'{self.index}_{self.name}')
+        layer_path = os.path.join(self.inter_features_path, self.label)
         if not os.path.exists(layer_path):
             os.makedirs(layer_path)
         
@@ -86,30 +118,11 @@ class Main_wrapper(nn.Module):
         self.feats_archive.add_flow(file_path)
 
 
-    def forward(self, x, *args, **kwargs):
-        out = self.main_layer(x, *args, **kwargs)
-
-        if self.record_comps and self.Trainable:
-            self.comp_archive.record_comps(self.main_layer, x, args, kwargs)
-            self.comp_archive.record_inf_time(self.main_layer, x, args, kwargs)
-
-        if self.record_inter_features:
-            self.save_recorded_features(out.clone())
-            self.record_inter_features = False
-
-        if self.record_sim == True:
-            self.inter_channel_div(out.clone(), self.sim_dim)
-
-        return out
-    
-    def inter_channel_div(self, x, dim):
-        if self.sim_method == 'cosine':
+    def inter_channel_div(self, x, sim_method, dim):
+        if sim_method == 'cosine':
             sim = cosine_similarity(x, dim)
-        elif self.sim_method == 'kl_divergence':
+        elif sim_method == 'kl_divergence':
             sim = kl_divergence(x, dim)
         else:
             raise ValueError("Invalid similarity method. Choose 'cosine' or 'kl_divergence'.")
         self.sim_scores.append(sim)
-
-
-        

@@ -33,7 +33,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "torch>=2.1",
+    "torch>=2.3",
     "numpy",
     "matplotlib",
     "ptflops",

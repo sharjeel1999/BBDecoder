@@ -15,15 +15,15 @@ class LayerAnalyzer():
             save_folder = os.path.join(self.save_path, 'Weight_histograms')
         os.makedirs(save_folder, exist_ok = True)
 
-        for name, module in self.model.named_children():
-            if module.index in layer_inds and module.Trainable:
-                if isinstance(getattr(module.main_layer, 'weight', None), torch.Tensor):
-                    self._save_weight_hist(module.main_layer.weight, module.name, save_folder)
+        for layer in self.get_layers(layer_inds):
+            if layer.Trainable:
+                if isinstance(getattr(layer.main_layer, 'weight', None), torch.Tensor):
+                    self._save_weight_hist(layer.main_layer.weight, layer.name, save_folder)
                 else:
                     # A block of several layers: one histogram for each weight inside it
-                    for sub_name, param in module.main_layer.named_parameters():
+                    for sub_name, param in layer.main_layer.named_parameters():
                         if "weight" in sub_name:
-                            self._save_weight_hist(param, f'{module.name}.{sub_name}', save_folder)
+                            self._save_weight_hist(param, f'{layer.name}.{sub_name}', save_folder)
 
     def _save_weight_hist(self, weight, title, save_folder):
         plt.figure()
@@ -42,15 +42,16 @@ class LayerAnalyzer():
 
         Args:
             threshold: Largest magnitude to remove.
-            layer_inds (optional): Layers to prune. Default: the layers whose gradients were
-                collected last, or every layer if none were.
+            layer_inds (optional): Layers to prune. Only a layer's own weight is pruned, so
+                select the layers inside a block by name. Default: the layers whose gradients
+                were collected last, or every top-level layer if none were.
         """
         if layer_inds is None:
             layer_inds = self.layer_inds
 
-        for name, module in self.model.named_children():
-            weight = getattr(module.main_layer, 'weight', None)
-            if isinstance(weight, torch.Tensor) and (layer_inds is None or module.index in layer_inds):
+        for layer in self.get_layers(layer_inds):
+            weight = getattr(layer.main_layer, 'weight', None)
+            if isinstance(weight, torch.Tensor):
                 with torch.no_grad():
                     weight.mul_(weight.abs() > threshold)
 

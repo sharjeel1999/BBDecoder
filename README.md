@@ -29,14 +29,33 @@ This installs PyTorch and the other required packages. Some features need extra 
 
 ### Initialization
 
-Start by wrapping the entire model. Each layer in the model is assigned a name and a unique layer ID. 
+Start by passing the entire model. The model itself is not changed: layers are recorded with PyTorch hooks, which are removed after each analysis. Checkpoints keep working as usual.
 ```
 from BBDecoder import Master_analyzer
 
 model = resnet50().to(device)
 wrapped_model = Master_analyzer(model, save_path = './analysis', input_size = (1, 3, 32, 32))
 ```
-`model` is the model to be analyzed. `save_path` is the main path where all the analysis data will be saved. `input_size` is the shape of one input, used for the complexity summary and the architecture graph. `(3, 32, 32)` works as well. Sizes with four or more dimensions must include the batch dimension. Leave `input_size` out for models that don't take a single float tensor, such as language models.
+`model` is the model to be analyzed. `save_path` is the main path where all the analysis data will be saved. `input_size` is the shape of one input, used for the complexity summary and the architecture graph. `(3, 32, 32)` works as well. Sizes with four or more dimensions must include the batch dimension. Leave `input_size` out for models that don't take a single float tensor, such as language models. `depth` sets how many levels of nested layers are listed and drawn (3 by default).
+
+### Selecting layers
+
+Every function that takes `layer` or `layer_inds` accepts an index, a name, or a mix of both. Top-level layers have an index. Every layer has a name, including those inside blocks. Both are printed during initialization.
+
+```
+wrapped_model.get_sim(x, layer_inds = [0, 'layer1', 'layer3.0.conv2'], dim = 1)
+```
+
+This works for any model built from PyTorch modules, including transformers:
+
+```
+wrapped_model = Master_analyzer(gpt2, save_path = './analysis')
+wrapped_model.get_sim(input_ids, layer_inds = ['transformer.h.0.attn', 'transformer.h.5.mlp'], dim = 1, attention_mask = mask)
+```
+
+If a layer returns several values, the first tensor is used. Extra arguments for the model, such as `attention_mask`, can be passed to `forward_propagation`, `get_sim`, `get_inter_features` and `GradCAM_run`.
+
+To load a checkpoint that was saved from a model wrapped by an earlier version, use `load_matching_weights(model, checkpoint)` from `BBDecoder.utilities`.
 
 ### Gradient analysis
 
@@ -76,7 +95,7 @@ _L1 and L2 norms differentiating between stable and unstable training process._
 
 ### Weight histograms
 
-`wrapped_model.visualize_weight_hist(layer_inds, save_folder)` can be used to save weight histograms for layers with unique ID specified in `layer_inds`. `save_folder = None` by default, results will be saved in the path specified during initialization if no path specified.
+`wrapped_model.visualize_weight_hist(layer_inds, save_folder)` can be used to save weight histograms for the layers specified in `layer_inds`. `save_folder = None` by default, results will be saved in the path specified during initialization if no path specified.
 
 Weight histograms can be used to identify saturation, divergence and clustering in layer weights. Weights clustering at extreme ends can saturate activation functions. Clustering of weights around certain values in convolution operation can point towards kernels with similar values, this would prevent the network to distinguish between subtle features.
 
