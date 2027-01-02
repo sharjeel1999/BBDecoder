@@ -32,6 +32,7 @@ class Main_wrapper:
         self.f_width, self.f_height = None, None
         self.post_proc_function = None
         self.feature_hook = None
+        self.features = None
 
         self.feats_archive = FlowArchive()
         self.grad_archive = GradArchive()
@@ -58,15 +59,18 @@ class Main_wrapper:
 
         return self.main_layer.register_forward_hook(hook)
 
-    def record_features(self, path, post_proc = None):
-        """Saves the next output of the layer, then stops recording."""
+    def record_features(self, path = None, post_proc = None):
+        """Keeps the next output of the layer, and saves it if there is a path. Then stops recording."""
         self.inter_features_path = path
         if post_proc is not None:
             self.post_proc_function = post_proc
 
         def hook(module, inputs, output):
             self.stop_feature_recording()
-            self.save_recorded_features(first_tensor(output).detach().clone())
+            features = first_tensor(output).detach().clone()
+            self.features = features.cpu()
+            if path is not None:
+                self.save_recorded_features(features)
 
         self.stop_feature_recording()
         self.feature_hook = self.main_layer.register_forward_hook(hook)

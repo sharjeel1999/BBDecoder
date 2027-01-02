@@ -57,6 +57,52 @@ If a layer returns several values, the first tensor is used. Extra arguments for
 
 To load a checkpoint that was saved from a model wrapped by an earlier version, use `load_matching_weights(model, checkpoint)` from `BBDecoder.utilities`.
 
+### Working with results
+
+Every analysis returns its data. The functions that save charts return the same data as well.
+
+| Function | Returns |
+| --- | --- |
+| `get_collected_grads()`, `save_collected_grads()` | mean, max, L1 and L2 of each parameter in each iteration |
+| `get_sim()` | similarity score of each layer |
+| `get_comps()`, `save_comps_plots()` | operations and inference time of each layer |
+| `get_weight_hist()`, `visualize_weight_hist()` | histogram bins of each weight |
+| `get_inter_features()` | the features, as a tensor |
+| `GradCAM_run()` | the heatmap, as an array |
+
+Except for the last two, this is a `Result`, a small table:
+
+```
+result = wrapped_model.get_sim(x, layer_inds = [0, 'layer1'], dim = 1)
+print(result)                     # shows the table
+result['score']                   # one column
+result.for_layer('layer1')        # one layer
+result.to_csv('similarity.csv')
+result.to_dataframe()             # needs pandas
+
+result.save('similarity.json')
+result = Result.load('similarity.json')
+```
+
+Compare runs side by side:
+
+```
+from BBDecoder import Result, compare_results
+from BBDecoder.visualizer import plot_comparison, save_figure
+
+table = compare_results({'baseline': baseline, 'pruned': pruned}, value = 'score')
+save_figure(plot_comparison(table), 'comparison.png')
+```
+
+Send results to an experiment tracker:
+
+```
+result.log_to(SummaryWriter('runs'), step = epoch)   # TensorBoard
+wandb.log(result.scalars())                          # one number per layer
+```
+
+`BBDecoder.visualizer` also has `plot_gradient_flow`, `plot_gradient_norms`, `plot_weight_hist` and `plot_comps`. Each takes a result and returns a matplotlib figure that you can change before saving.
+
 ### Gradient analysis
 
 `wrapped_model.backward_propagation()` can be used to get gradients of each layer and also the L1 and L2 norms of the gradient for each itteration.
@@ -118,7 +164,7 @@ wrapped_model.get_sim(inputs[:1].to(device), layer_inds = [0, 1, 2, 3, 4, 5, 6],
 
 ### Get Intermediate Features
 
-You can easily record intermediate features from each layer in the model through `get_inter_features(test_input, layer, path, post_proc = None)`. `test_input` is the input you want to use to extract the features, the output features of `layer` will be stored at path `path`. `post_proc` is a function applied to the output features of `layer` before they are saved. It must return a numpy image. By default the channels are averaged into one image. Features that are not images are saved as `.npy` files.
+You can easily record intermediate features from each layer in the model through `get_inter_features(test_input, layer, path = None, post_proc = None)`. `test_input` is the input you want to use to extract the features, the output features of `layer` are returned, and also stored at `path` if you give one. `post_proc` is a function applied to the output features of `layer` before they are saved. It must return a numpy image. By default the channels are averaged into one image. Features that are not images are saved as `.npy` files.
 
 
 For example if you want to check the intermediate features of a certain layer after a training loop you can do so as follows

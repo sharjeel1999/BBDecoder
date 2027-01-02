@@ -1,17 +1,16 @@
-from .visualizer import list_layers, draw_graph
+from .visualizer import list_layers, draw_graph, plot_comps, save_figure
 from .analysis import GradAnalyzer, LayerAnalyzer
 from .wrappers import Main_wrapper
 from .utilities import evaluation_mode, batched_input_size, first_tensor
+from .archives import Result
 
 import torch
 import torch.nn as nn
 from torch.utils.flop_counter import FlopCounterMode
-import csv
 import difflib
 import os
 import sys
 import numpy as np
-import matplotlib.pyplot as plt
 
 from ptflops import get_model_complexity_info
 
@@ -213,43 +212,31 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
                 self.collect_grads(layer_inds)
 
     # should i create a CompAnalyzer class in analysis folder and move this function there? CHECK THIS.........
-    def save_comps_plots(self, save_folder):
-        #create 2 plt plots one for flops and one for inference time
-        flops = []        
-        inf_times = []
-        layer_names = []
+    def get_comps(self):
+        """
+        Returns the multiply-accumulate operations and inference time (in seconds) of the
+        layers measured by forward_propagation(x, record_comps = True), one row per layer.
+        """
+        rows = []
         for layer in self.layers.values():
             comps_info = layer.comp_archive.get_comps()
-            if comps_info['flops'] is not None and layer.Trainable:
-                flops.append(comps_info['flops'])
-                inf_times.append(comps_info['inf_time'])
-                layer_names.append(layer.name)
+            if comps_info['flops'] is not None:
+                rows.append({'layer': layer.name, 'macs': comps_info['flops'], 'inf_time': comps_info['inf_time'],
+                             'trainable': layer.Trainable})
 
-        if len(layer_names) == 0:
+        if len(rows) == 0:
             raise ValueError("Nothing recorded. Call forward_propagation(x, record_comps = True) first.")
+        return Result('comps', rows, values = ['macs', 'inf_time'])
 
-        os.makedirs(save_folder, exist_ok = True)
-        plt.figure(figsize=(10, 5))
-        plt.subplot(1, 2, 1)
-        plt.bar(layer_names, flops)
-        plt.title('MACs per Layer')
-        plt.xlabel('Layer')
-        plt.ylabel('MACs')
-        plt.xticks(rotation=45)
-        plt.grid(axis='y')
-        
-        plt.subplot(1, 2, 2)
-        plt.bar(layer_names, inf_times)
-        plt.title('Inference Time per Layer')
-        plt.xlabel('Layer')
-        plt.ylabel('Inference Time (seconds)')
-        plt.xticks(rotation=45)
-        plt.grid(axis='y')
 
-        save_path = os.path.join(save_folder, 'comps_plots.png')
-        plt.tight_layout()
-        plt.savefig(save_path)
-        plt.close()
+    def save_comps_plots(self, save_folder):
+        """Saves a chart of the trainable layers. Returns the data of all layers, as in get_comps()."""
+        result = self.get_comps()
+        trainable = Result(result.kind, [row for row in result if row['trainable']], result.values)
+        if len(trainable) == 0:
+            raise ValueError("None of the measured layers has trainable parameters. Use plot_comps(get_comps()) to draw them.")
+        save_figure(plot_comps(trainable), os.path.join(save_folder, 'comps_plots.png'))
+        return result
 
 
     # save_tracked_data() is no longer needed collect_grads() in GradAnalyzer does this.
@@ -259,17 +246,10 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
         Saves the collected L1 and L2 gradient norms as a csv file.
         Call it before save_collected_grads(), which clears the collected data.
         """
-        if len(self.l1_norm) == 0:
-            raise ValueError("No gradients collected. Call backward_propagation(loss, collect_grads = True, layer_inds = [...]) first.")
-
-        os.makedirs(save_folder, exist_ok = True)
-        save_path = os.path.join(save_folder, 'tracked_grads.csv')
-        with open(save_path, 'w', newline = '') as file:
-            writer = csv.writer(file)
-            writer.writerow(['Iteration', 'Layer', 'L1', 'L2'])
-            for i in range(len(self.l1_norm)):
-                for j, layer in enumerate(self.rec_layers):
-                    writer.writerow([i, layer, self.l1_norm[i][j], self.l2_norm[i][j]])
+        result = self.get_collected_grads()
+        rows = [{'Iteration': row['iteration'], 'Layer': row['layer'], 'L1': row['l1'], 'L2': row['l2']} for row in result]
+        Result(result.kind, rows).to_csv(os.path.join(save_folder, 'tracked_grads.csv'))
+        return result
 
 
     # Runs a forward prop, so it must stay here
@@ -286,6 +266,9 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
                 KL divergence is 0 for identical features and grows as they differ.
                 Cosine similarity is 1 for identical features.
             model_kwargs: Other arguments for the model, such as attention_mask.
+
+        Returns:
+            A result with one row per layer and its 'score', averaged over the batch.
         """
         layers = self.get_layers(layer_inds)
         counts = [len(layer.sim_scores) for layer in layers]
@@ -298,11 +281,16 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
         finally:
             self._remove_hooks(hooks)
 
+        rows = []
         for layer, count in zip(layers, counts):
             if len(layer.sim_scores) == count:
                 raise self._did_not_run(layer)
             index = '' if layer.index is None else f'Layer Index: {layer.index}, '
             print(f'{index}Layer Name: {layer.name}, Similarity Scores: {layer.sim_scores}')
+            scores = [score.mean().item() for score in layer.sim_scores[count:]]
+            rows.append({'layer': layer.name, 'score': sum(scores) / len(scores)})
+
+        return Result('similarity', rows, values = ['score'], info = {'sim_method': sim_method, 'dim': dim})
 
 
     def initiate_feature_recoding(self, layer, path, post_proc = None):
@@ -315,17 +303,20 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
         self.get_layer(layer).record_features(path, post_proc)
 
     # Maybe do this for a batch of inputs instead of a single test_input
-    def get_inter_features(self, test_input, layer, path, post_proc = None, **model_kwargs):
+    def get_inter_features(self, test_input, layer, path = None, post_proc = None, **model_kwargs):
         """
-        Saves the intermediate features of the specified layer.
+        Returns the intermediate features of the specified layer, and saves them if there is a path.
 
         Args:
             test_input: Input tensor to be passed through the model.
             layer: Layer to be processed.
-            path: Folder Path to save the intermediate features.
-            post_proc (optional): Function that turns the features into a numpy image of shape
+            path (optional): Folder Path to save the intermediate features. Saving needs a batch size of 1.
+            post_proc (optional): Function that turns the saved features into a numpy image of shape
                 [height, width] or [height, width, 3]. By default the channels are averaged.
             model_kwargs: Other arguments for the model, such as attention_mask.
+
+        Returns:
+            The output of the layer as a tensor on the CPU, before post_proc.
         """
 
         self.initiate_feature_recoding(layer, path, post_proc)
@@ -336,8 +327,10 @@ class Master_analyzer(nn.Module, GradAnalyzer, LayerAnalyzer):
                 _ = self.model(test_input, **model_kwargs)
             if layer.feature_hook is not None:
                 raise self._did_not_run(layer)
+            return layer.features
         finally:
             layer.stop_feature_recording()
+            layer.features = None
 
     # initiate recording before calling this function. initiate recoding -> train -> compile_feature_evolution
     def compile_feature_evolution(self, layer, fps = 5):

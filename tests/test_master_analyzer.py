@@ -9,6 +9,7 @@ import matplotlib.pyplot as plt
 
 from BBDecoder import Master_analyzer
 from BBDecoder.utilities import load_matching_weights
+from BBDecoder.visualizer import plot_gradient_flow
 
 
 class SmallCNN(nn.Module):
@@ -113,14 +114,13 @@ def test_save_collected_grads(analyzer, tmp_path, iterations):
 
 
 @pytest.mark.parametrize("y_max", [None, 0.02])
-def test_gradient_axis(analyzer, monkeypatch, y_max):
+def test_gradient_axis(analyzer, y_max):
     train_step(analyzer)
     analyzer.max_grads = np.array([[0.001, 0.5, 3.0, 0.1]])
-    tops = []
-    original = plt.savefig
-    monkeypatch.setattr(plt, "savefig", lambda *a, **k: (tops.append(plt.ylim()[1]), original(*a, **k)))
-    analyzer.save_collected_grads(ep = 0, y_max = y_max)
-    assert tops[0] == y_max if y_max else tops[0] >= 3.0
+    fig = plot_gradient_flow(analyzer.get_collected_grads(), y_max)
+    top = fig.axes[0].get_ylim()[1]
+    plt.close(fig)
+    assert top == y_max if y_max else top >= 3.0
 
 
 def test_unused_parameters_count_as_zero(analyzer):

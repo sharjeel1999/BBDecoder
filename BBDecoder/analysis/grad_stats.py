@@ -1,9 +1,11 @@
 import os
 import numpy as np
 import matplotlib.pyplot as plt
-from matplotlib.lines import Line2D
 
 import torch
+
+from ..archives import Result
+from ..visualizer import plot_gradient_flow, plot_gradient_norms, save_figure
 
 class GradAnalyzer():
     def __init__(self):
@@ -32,6 +34,28 @@ class GradAnalyzer():
             self.l2_norm = np.vstack((self.l2_norm, l2_norm))
 
 
+    def get_collected_grads(self):
+        """
+        Returns the gradients collected so far, with one row for each parameter in each
+        iteration: the mean and max of the absolute gradient, and its L1 and L2 norm.
+        """
+        if len(self.ave_grads) == 0:
+            raise ValueError("No gradients collected. Call backward_propagation(loss, collect_grads = True, layer_inds = [...]) first.")
+
+        rows = [{'iteration': i, 'layer': layer, 'mean': self.ave_grads[i][j], 'max': self.max_grads[i][j],
+                 'l1': self.l1_norm[i][j], 'l2': self.l2_norm[i][j]}
+                for i in range(len(self.ave_grads)) for j, layer in enumerate(self.rec_layers)]
+        return Result('gradients', rows, values = ['mean', 'max', 'l1', 'l2'])
+
+
+    def clear_collected_grads(self):
+        self.ave_grads = []
+        self.max_grads = []
+        self.rec_layers = None
+        self.l1_norm = []
+        self.l2_norm = []
+
+
     def save_collected_grads(self, ep, save_folder = None, y_max = None):
         """
         Saves the gradient flow chart and the norm of each parameter, then clears the collected data.
@@ -41,75 +65,21 @@ class GradAnalyzer():
             save_folder (optional): Folder for the charts. Default: 'Gradient_saves' in save_path.
             y_max (optional): Top of the gradient axis, to zoom in on small gradients.
                 By default the axis fits the largest gradient.
+
+        Returns:
+            The collected data, as in get_collected_grads().
         """
-        if len(self.ave_grads) == 0:
-            raise ValueError("No gradients collected. Call backward_propagation(loss, collect_grads = True, layer_inds = [...]) first.")
+        result = self.get_collected_grads()
 
-        # Max of the Max grads !! or mean of max grads??
-        max_grads = np.max(self.max_grads, axis = 0)
-        ave_grads = np.mean(self.ave_grads, axis = 0)
-
-        plt.figure(figsize=(15, 6)) # (width, height)
-
-        plt.bar(np.arange(len(max_grads)), max_grads, alpha=0.1, lw=1, color="c")
-        plt.bar(np.arange(len(max_grads)), ave_grads, alpha=0.1, lw=1, color="b")
-        plt.hlines(0, -0.5, len(ave_grads)-0.5, lw=2, color="k" )
-        plt.xticks(range(0,len(ave_grads), 1), self.rec_layers, rotation="vertical")
-        plt.xlim(left=-0.5, right=len(ave_grads)-0.5)
-        top = y_max if y_max is not None else max_grads.max() * 1.05
-        if np.isfinite(top) and top > 0:
-            plt.ylim(bottom = -0.05 * top, top = top)
-        plt.xlabel("Layers")
-        plt.ylabel("average gradient")
-        plt.title("Gradient flow")
-        plt.grid(True)
-        plt.legend([Line2D([0], [0], color="c", lw=4),
-                    Line2D([0], [0], color="b", lw=4),
-                    Line2D([0], [0], color="k", lw=4)], ['max-gradient', 'mean-gradient', 'zero-gradient'])
-        plt.tight_layout()
-
-        if save_folder == None:
+        if save_folder is None:
             save_folder = os.path.join(self.save_path, 'Gradient_saves')
-            
-        save_path = os.path.join(save_folder, f'Epoch_{ep}_Grad_graph.jpg')
-        if not os.path.exists(save_folder):
-            os.makedirs(save_folder)
-        plt.savefig(save_path)
-        plt.close()
 
-        self.plot_paired_lines_from_arrays(save_folder, ep)
+        save_figure(plot_gradient_flow(result, y_max), os.path.join(save_folder, f'Epoch_{ep}_Grad_graph.jpg'))
+        for layer in result.layers:
+            save_figure(plot_gradient_norms(result, layer), os.path.join(save_folder, 'norms', f'Epoch_{ep}_{layer}.jpg'))
 
-        self.ave_grads = []
-        self.max_grads = []
-        self.rec_layers = None
-        self.l1_norm = []
-        self.l2_norm = []
-
-
-    def plot_paired_lines_from_arrays(self, save_dir, ep):
-        
-        norm_save_path = os.path.join(save_dir, 'norms')
-        if not os.path.exists(norm_save_path):
-            os.makedirs(norm_save_path)
-
-        a, b = self.l1_norm.shape  # Get the dimensions (both arrays have the same shape)
-
-        for i in range(b):
-            plt.figure(figsize=(10, 6))  # Create a new figure for each pair of lines
-            plt.title(f"Gradient norm (Layer {self.rec_layers[i]})")  # Unique title for each subplot
-            plt.xlabel('Iterations')
-            plt.ylabel("Gradient Norm")
-
-            # Plot the two lines on the same graph
-            plt.plot(self.l1_norm[:, i], label=f'L1', color='blue')
-            plt.plot(self.l2_norm[:, i], label=f'L2', color='orange')
-
-            plt.legend()
-            plt.grid(True)
-            
-            save_path = os.path.join(norm_save_path, f'Epoch_{ep}_{self.rec_layers[i]}.jpg')
-            plt.savefig(save_path)
-            plt.close()
+        self.clear_collected_grads()
+        return result
 
 
     def generate_hist(self, p, index):

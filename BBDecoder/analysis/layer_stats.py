@@ -6,34 +6,49 @@ import matplotlib.pyplot as plt
 import os
 from pathlib import Path
 
+from ..archives import Result
+from ..visualizer import plot_weight_hist, save_figure
+
 class LayerAnalyzer():
     def __init__(self):
         pass
 
-    def visualize_weight_hist(self, layer_inds, save_folder = None):
-        if save_folder is None:
-            save_folder = os.path.join(self.save_path, 'Weight_histograms')
-        os.makedirs(save_folder, exist_ok = True)
+    def get_weight_hist(self, layer_inds, bins = 50):
+        """
+        Returns the histogram of each weight in the layers, with one row for each bin.
 
+        Args:
+            layer_inds: Layers to be processed, by index or name.
+            bins: Number of bins.
+        """
+        rows = []
         for layer in self.get_layers(layer_inds):
             if layer.Trainable:
                 if isinstance(getattr(layer.main_layer, 'weight', None), torch.Tensor):
-                    self._save_weight_hist(layer.main_layer.weight, layer.name, save_folder)
+                    rows += self._weight_hist_rows(layer.main_layer.weight, layer.name, bins)
                 else:
                     # A block of several layers: one histogram for each weight inside it
                     for sub_name, param in layer.main_layer.named_parameters():
                         if "weight" in sub_name:
-                            self._save_weight_hist(param, f'{layer.name}.{sub_name}', save_folder)
+                            rows += self._weight_hist_rows(param, f'{layer.name}.{sub_name}', bins)
+        return Result('weight_hist', rows)
 
-    def _save_weight_hist(self, weight, title, save_folder):
-        plt.figure()
-        plt.hist(weight.detach().cpu().numpy().flatten(), bins = 50)
-        plt.title(f"Weight Histogram - {title}")
-        plt.xlabel("Weight Value")
-        plt.ylabel("Frequency")
-        plt.grid(True)
-        plt.savefig(os.path.join(save_folder, f'hist_{title}.jpg'))
-        plt.close()
+    def _weight_hist_rows(self, weight, name, bins):
+        counts, edges = np.histogram(weight.detach().float().cpu().numpy(), bins = bins)
+        return [{'layer': name, 'bin_start': start, 'bin_end': end, 'count': count}
+                for start, end, count in zip(edges[:-1], edges[1:], counts)]
+
+    def visualize_weight_hist(self, layer_inds, save_folder = None, bins = 50):
+        """
+        Saves a histogram of each weight in the layers. Returns the data, as in get_weight_hist().
+        """
+        if save_folder is None:
+            save_folder = os.path.join(self.save_path, 'Weight_histograms')
+
+        result = self.get_weight_hist(layer_inds, bins)
+        for layer in result.layers:
+            save_figure(plot_weight_hist(result, layer), os.path.join(save_folder, f'hist_{layer}.jpg'))
+        return result
 
     def threshold_pruning(self, threshold, layer_inds = None):
         """
